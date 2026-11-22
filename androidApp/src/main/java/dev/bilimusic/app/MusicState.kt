@@ -19,6 +19,18 @@ internal class MusicState(private val context: Context, private val scope: Corou
     private val api = BiliAccountClient()
     private val preferences = context.getSharedPreferences("library", Context.MODE_PRIVATE)
     private val credentials = AndroidLoginStore(context)
+    private val onlineLyrics = OnlineLyrics()
+    var jojoLyrics by mutableStateOf(preferences.getBoolean("jojoLyrics", false))
+        private set
+
+    fun changeLyricStyle(jojo: Boolean) {
+        jojoLyrics = jojo
+        preferences.edit().putBoolean("jojoLyrics", jojo).apply()
+    }
+
+    suspend fun findLyrics(song: Song, durationMs: Int) = withContext(Dispatchers.IO) {
+        onlineLyrics.find(song.title, song.video.author, (durationMs + 500) / 1000)
+    }
 
     var screen by mutableStateOf("首页")
         private set

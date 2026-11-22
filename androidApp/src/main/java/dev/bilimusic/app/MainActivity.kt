@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import dev.bilimusic.core.lyricAt
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -424,6 +425,15 @@ private fun PlayerContent(
             "登录" -> item { QrLogin(state) }
             "设置" -> {
                 item {
+                    Column {
+                        Text("歌词样式")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(!state.jojoLyrics, { state.changeLyricStyle(false) }, { Text("普通") })
+                            FilterChip(state.jojoLyrics, { state.changeLyricStyle(true) }, { Text("黄紫色动态") })
+                        }
+                    }
+                }
+                item {
                 Card(Modifier.fillMaxWidth().clickable { state.navigate("主题切换") }) {
                     Row(Modifier.padding(16.dp)) {
                         Text("主题切换", Modifier.weight(1f))
@@ -589,6 +599,33 @@ private fun PlayerBar(state: MusicState, open: (String) -> Unit) {
                 textAlign = if (song == null) TextAlign.Center else TextAlign.Start,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             var drag by remember(state.current) { mutableStateOf<Float?>(null) }
+            val duration = state.duration
+            var lyrics by remember(song?.key, duration) { mutableStateOf(emptyList<dev.bilimusic.core.LyricLine>()) }
+            var lyricStatus by remember(song?.key, duration) { mutableStateOf("") }
+            LaunchedEffect(song?.key, duration) {
+                if (song == null || duration <= 0) return@LaunchedEffect
+                lyricStatus = "正在查找歌词…"
+                try {
+                    lyrics = state.findLyrics(song, duration)
+                    lyricStatus = if (lyrics.isEmpty()) "未找到同步歌词" else ""
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    lyricStatus = "歌词加载失败"
+                }
+            }
+            val line = lyrics.lyricAt((drag?.toLong() ?: state.position.toLong()))
+            if (line.isNotBlank()) {
+                MaterialText(line, Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    color = if (state.jojoLyrics) Color(0xFFFFD64A) else MaterialTheme.colorScheme.primary,
+                    fontStyle = if (state.jojoLyrics) androidx.compose.ui.text.font.FontStyle.Italic else null,
+                    fontWeight = if (state.jojoLyrics) androidx.compose.ui.text.font.FontWeight.Black else null,
+                    style = if (state.jojoLyrics) MaterialTheme.typography.titleLarge.copy(
+                        shadow = androidx.compose.ui.graphics.Shadow(Color.Black, Offset(2f, 3f), 3f)
+                    ) else MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (lyricStatus.isNotBlank()) Text(lyricStatus, style = MaterialTheme.typography.labelSmall)
             if (state.current != null) {
                 if (state.preparing) {
                     Row(

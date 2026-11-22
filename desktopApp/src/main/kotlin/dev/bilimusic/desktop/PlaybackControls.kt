@@ -62,6 +62,13 @@ internal class PlaybackIcon(private val kind: String) : Icon {
    a.color = component.foreground
    a.stroke = BasicStroke(1.8f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
    when (kind) {
+    "lyrics" -> {
+     a.drawRoundRect(2, 2, 18, 18, 5, 5)
+     a.font = Font(desktopFont, Font.BOLD, 12)
+     val text = "词"
+     val metrics = a.fontMetrics
+     a.drawString(text, (22 - metrics.stringWidth(text)) / 2, (22 - metrics.height) / 2 + metrics.ascent)
+    }
     "play" -> a.fillPolygon(intArrayOf(7, 17, 7), intArrayOf(4, 11, 18), 3)
     "pause" -> { a.fillRoundRect(6, 4, 4, 14, 2, 2); a.fillRoundRect(13, 4, 4, 14, 2, 2) }
     "previous" -> { a.drawLine(5, 5, 5, 17); a.fillPolygon(intArrayOf(17, 7, 17), intArrayOf(5, 11, 17), 3) }

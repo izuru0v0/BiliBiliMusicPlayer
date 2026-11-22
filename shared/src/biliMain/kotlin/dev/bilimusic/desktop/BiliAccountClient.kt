@@ -73,6 +73,18 @@ internal class BiliAccountClient {
   }
  }
 
+ fun relatedMusic(bvid: String, account: BiliAccount?): List<BiliVideo> {
+  val data = request("$api/x/web-interface/archive/related?bvid=${encode(bvid)}",
+   account?.cookie, referer = "https://www.bilibili.com/video/$bvid/").first.optJSONArray("data")
+  val music = org.json.JSONArray()
+  val musicTypes = setOf(3, 28, 29, 30, 31, 59, 130, 193, 243, 244, 265, 266, 267)
+  for (index in 0 until (data?.length() ?: 0)) {
+   val item = data?.optJSONObject(index) ?: continue
+   if (item.optInt("tid") in musicTypes) music.put(item)
+  }
+  return parseBiliVideos(music)
+ }
+
  fun search(keyword: String, account: BiliAccount?): List<BiliVideo> = searchVideos(keyword, 1, account).items
 
  fun searchVideos(keyword: String, page: Int, account: BiliAccount?, order: String = "totalrank"): BiliPage<BiliVideo> {

@@ -30,11 +30,67 @@ private fun tintedSurface(strength: Double) = Color(
  (panelColor.blue + (accent.blue - panelColor.blue) * strength).toInt()
 )
 private const val defaultGreeting = "今天想要听点什么呢老大♡(｡•̀ᴗ-)✧"
+private fun lyricTitleFor(track: Track, page: Int, parts: List<BiliPart>): String? =
+ if (parts.size <= 1) track.title.takeIf(String::isNotBlank)
+ else parts.firstOrNull { it.page == page }?.title?.trim()?.takeIf(String::isNotBlank)
+
 class DesktopApp {
  private val frame=JFrame("B站音乐播放器")
  private val root=JPanel(BorderLayout(18,18))
  private val playlist=JComboBox<String>()
  private val storage=File(System.getProperty("bilimusic.data",System.getProperty("user.home")+"/.bilimusic"),"library.properties")
+ private val onlineLyrics = OnlineLyrics()
+ private var jojoLyrics = false
+ private var lyricTrackId: String? = null
+ private var lyricSearchTitle: String? = null
+ private var lyricWorker: SwingWorker<List<LyricLine>, Unit>? = null
+ private var lyricStatus = ""
+ private var lyrics = emptyList<LyricLine>()
+ private var desktopLyrics: DesktopLyricsWindow? = null
+
+ private fun toggleDesktopLyrics() {
+  val window = desktopLyrics ?: DesktopLyricsWindow(frame).also { desktopLyrics = it }
+  window.update(tr("桌面歌词"), jojoLyrics)
+  window.toggle()
+ }
+
+ private fun updateLyrics(track: Track?, duration: Int) {
+  if (track?.id != lyricTrackId) {
+   lyricWorker?.cancel(true)
+   lyricWorker = null
+   lyricTrackId = track?.id
+   lyricStatus = ""
+   lyrics = emptyList()
+  }
+  if (track == null || duration <= 0 || lyricWorker != null) return
+  val title = lyricSearchTitle ?: run {
+   lyricStatus = "未找到同步歌词"
+   return
+  }
+  lyricStatus = "正在查找歌词…"
+  lyricWorker = object : SwingWorker<List<LyricLine>, Unit>() {
+   override fun doInBackground() = onlineLyrics.find(title, track.creator, duration)
+
+   override fun done() {
+    if (lyricWorker !== this || isCancelled) return
+    runCatching { get() }.onSuccess {
+     lyrics = it
+     lyricStatus = if (it.isEmpty()) "未找到同步歌词" else ""
+    }.onFailure { lyricStatus = "歌词加载失败" }
+   }
+  }.apply { execute() }
+ }
+ private fun chooseLyricStyle() {
+  showPlayerDialog("歌词样式", JLabel(tr(if (jojoLyrics) "黄紫色动态" else "普通")), closable = true) { dialog ->
+   listOf("普通", "黄紫色动态").mapIndexed { index, name ->
+    button(name) {
+     jojoLyrics = index == 1
+     runCatching { save() }.onFailure { showPlaylistNotice("保存设置失败", "无法保存歌词样式") }
+     dialog.dispose()
+    }
+   }
+  }
+ }
  private var tracks=listOf<Track>()
  private var names = mutableListOf<String>()
  private var english = false
@@ -96,7 +152,7 @@ class DesktopApp {
  private var coverRequest: SwingWorker<Icon?, Unit>? = null
  private val nowPlaying = ScrollingTitle("尚未播放音乐")
  private val nowDetail = JLabel(" ")
- private val browsePages = setOf("搜索结果", "UP主", "UP主详情", "合集详情", "我的合集", "音乐库", "最近播放")
+ private val browsePages = setOf("心动模式", "搜索结果", "UP主", "UP主详情", "合集详情", "我的合集", "音乐库", "最近播放")
  private val browser = PagedBrowser(::button, ::requestError, ::tr)
  private val recommendationGrid = JPanel(GridLayout(0, 2, 10, 8)).apply { isOpaque = false }
  private val recommendationMessage = JLabel("", SwingConstants.CENTER)
@@ -106,10 +162,12 @@ class DesktopApp {
  private var creatorQueueWorker: SwingWorker<List<Track>, Unit>? = null
  private var recommendationsOpened = false
  private val knownVideos = mutableMapOf<String, BiliVideo>()
+ private val recommendationPreferences = Properties()
  private val followGroups = Properties()
  private val groupMembers = mutableSetOf<Long>()
- private var previousDiscover = emptySet<String>()
  private var rankingCache = emptyList<BiliVideo>()
+ private var homeMusicFeed = HomeMusicFeed()
+ private var homeMusicFeedAccount: Long? = null
  private var updateSidebar: () -> Unit = {}
  private val members=mutableMapOf<String,Set<String>>()
  private var recent=listOf<String>()
@@ -152,6 +210,7 @@ class DesktopApp {
     collectionQueueWorker?.cancel(true)
     collectionStatusTimer.stop()
     shuffleWorker?.cancel(true)
+    stopHeartMode()
     folderRequest?.cancel(true)
     thumbnailExecutor.shutdownNow()
    }
@@ -185,14 +244,15 @@ class DesktopApp {
    maximumSize = Dimension(Int.MAX_VALUE, 46)
    alignmentX = 0f
   }
-  for (name in listOf("首页", "最近播放", "UP主")) {
+  for (name in listOf("首页", "最近播放", "心动模式", "UP主")) {
    val row = sidebarRow(name) {
     when (name) {
+     "心动模式" -> chooseHeartPlaylists()
      "UP主" -> showFavoriteCreators()
      else -> { page = name; refresh() }
     }
    }
-   val iconName = mapOf("首页" to "home", "最近播放" to "recent", "UP主" to "creator")[name]
+   val iconName = mapOf("首页" to "home", "最近播放" to "recent", "心动模式" to "heart", "UP主" to "creator")[name]
    if (iconName != null) { row.icon = PlaybackIcon(iconName); row.iconTextGap = 10 }
    navButtons[name] = row
    brand.add(row)
@@ -336,6 +396,9 @@ class DesktopApp {
   val dragArea = clearPanel(BorderLayout())
   dragArea.toolTipText = "拖动窗口"
   top.add(dragArea, BorderLayout.CENTER)
+  installWindowDrag(root)
+  installWindowDrag(top)
+  installWindowDrag(windowTools)
   installWindowDrag(dragArea)
   installWindowDrag(titleLabel)
   center.add(top, BorderLayout.NORTH)
@@ -386,7 +449,7 @@ class DesktopApp {
    maximumSize = Dimension(Int.MAX_VALUE, Int.MAX_VALUE)
    add(clearPanel(BorderLayout()).apply {
     add(label("新歌推荐", 22, Color(242, 240, 232), true), BorderLayout.WEST)
-    add(button("刷新") { loadHomeRecommendations(true) }, BorderLayout.EAST)
+    add(button("刷新") { loadHomeRecommendations() }, BorderLayout.EAST)
    }, BorderLayout.NORTH)
    recommendationMessage.font = Font(desktopFont, Font.PLAIN, 14)
    recommendationMessage.foreground = Color(181, 176, 160)
@@ -418,7 +481,9 @@ class DesktopApp {
      }, BorderLayout.EAST)
     }
     add(entry("主题切换", "settings", ::chooseTheme))
+    add(entry("歌词样式", "settings", ::chooseLyricStyle))
     add(entry("语言", "settings", ::chooseLanguage))
+    add(entry("推荐偏好", "heart", ::manageRecommendationPreferences))
    }, BorderLayout.NORTH)
   }, BorderLayout.CENTER)
   pages.add(settings, "settings")
@@ -542,7 +607,8 @@ class DesktopApp {
   val queueButton = playerControl("queue", "播放队列") {}
   queueButton.addActionListener { showQueue(queueButton) }
   bottom.add(clearPanel(FlowLayout(FlowLayout.RIGHT, 8, 12)).apply {
-   preferredSize = Dimension(172, 60)
+   preferredSize = Dimension(224, 60)
+   add(playerControl("lyrics", "桌面歌词", ::toggleDesktopLyrics))
    add(addToFolder)
    add(partsButton)
    add(queueButton)
@@ -550,7 +616,23 @@ class DesktopApp {
 
   var showingPause = false
   val titleTimer = Timer(30) { nowPlaying.advance() }.apply { start() }
-  val progressTimer = Timer(180) {
+  val lyricTimer = Timer(16) {
+   val session = audioSession
+   desktopLyrics?.takeIf { it.isVisible }?.let { window ->
+    updateLyrics(current, activeDuration)
+    val rawPositionMs = if (scrubbing) timeProgress.value * 1000L else session?.positionMs ?: 0
+    val positionMs = window.adjustedPosition(current?.id, rawPositionMs)
+    val nextIndex = lyrics.nextLyricIndex(positionMs)
+    val timedLine = lyrics.getOrNull(nextIndex - 1)
+    val line = timedLine?.text.orEmpty().ifBlank {
+     tr(if (current == null) "尚未播放音乐" else lyricStatus)
+    }
+    val nextLine = lyrics.getOrNull(nextIndex)?.text.orEmpty()
+    window.update(line, jojoLyrics, nextLine)
+    window.updateTiming(timedLine, positionMs)
+   }
+  }.apply { start() }
+  val progressTimer = Timer(60) {
    val session = audioSession
    val running = session != null && !session.isPaused
    val shownMode = partPlaybackMode ?: playbackMode
@@ -575,7 +657,7 @@ class DesktopApp {
   }
   progressTimer.start()
   frame.addWindowListener(object : java.awt.event.WindowAdapter() {
-   override fun windowClosed(e: java.awt.event.WindowEvent) { progressTimer.stop(); titleTimer.stop(); coverRequest?.cancel(true) }
+   override fun windowClosed(e: java.awt.event.WindowEvent) { progressTimer.stop(); lyricTimer.stop(); titleTimer.stop(); coverRequest?.cancel(true); lyricWorker?.cancel(true); desktopLyrics?.dispose() }
   })
   root.add(bottom, BorderLayout.SOUTH)
   styleInputs(root);frame.contentPane=root;frame.minimumSize=Dimension(1150,820);frame.setSize(1400,940);frame.setLocationRelativeTo(null);refresh()
@@ -757,40 +839,144 @@ class DesktopApp {
   }
  }
 
- private fun loadHomeRecommendations(forceRefresh: Boolean = false) {
+ private fun loadHomeRecommendations() {
   recommendationsOpened = true
   recommendationWorker?.cancel(true)
   val account = accountPanel?.signedInAccount
-  val cached = if (forceRefresh) emptyList() else rankingCache
+  if (homeMusicFeedAccount != (account?.id ?: 0L)) {
+   homeMusicFeed = HomeMusicFeed()
+   homeMusicFeedAccount = account?.id ?: 0L
+  }
+  val feed = homeMusicFeed
   val alreadySaved = members.values.flatten().toSet()
-  val previous = previousDiscover
+  val excluded = (alreadySaved + recent).map { it.substringBefore("#p=") }.toSet()
+  val seen = preferenceValues("seen")
+  val titles = preferenceValues("titles")
+  val hidden = preferenceValues("hidden")
+  val blocked = preferenceValues("blocked")
   recommendationMessage.text = ""
   val worker = object : SwingWorker<List<BiliVideo>, Unit>() {
-   override fun doInBackground() =
-    if (cached.isEmpty()) biliClient.musicRanking(account) else cached
+   override fun doInBackground(): List<BiliVideo> =
+    feed.collect(java.time.Instant.now().epochSecond,
+     enough = { RecommendationFilter.choose(it, excluded, seen, titles, hidden, blocked).size >= 10 },
+     fetch = { keyword, page -> biliClient.searchVideos(keyword, page, account, order = "pubdate") })
 
    override fun done() {
     if (recommendationWorker !== this || isCancelled) return
     recommendationWorker = null
     runCatching { get() }.onSuccess { ranked ->
+     if (accountPanel?.signedInAccount !== account) return@onSuccess
      rankingCache = ranked
-     val unsaved = ranked.filter { it.bvid !in alreadySaved }
-     homeRecommendations = (unsaved.filter { it.bvid !in previous }.shuffled() +
-      unsaved.filter { it.bvid in previous }.shuffled()).take(10)
-     previousDiscover = homeRecommendations.map(BiliVideo::bvid).toSet()
-     recommendationGrid.removeAll()
-     homeRecommendations.forEach { video ->
-      knownVideos[video.bvid] = video
-      recommendationGrid.add(trackRow(video.asTrack(), video, compact = true))
+     val saved = alreadySaved.map { it.substringBefore("#p=") }.toSet()
+     val next = RecommendationFilter.choose(ranked, saved + recent.map { it.substringBefore("#p=") },
+      preferenceValues("seen"), preferenceValues("titles"), preferenceValues("hidden"), preferenceValues("blocked"))
+     if (next.isEmpty()) {
+      recommendationMessage.text = "本次未找到更多符合偏好的近期音乐，可稍后刷新"
+     } else {
+      homeRecommendations = next
+      renderHomeRecommendations()
+      rememberRecommendations(homeRecommendations)
      }
-     recommendationGrid.revalidate()
-     recommendationGrid.repaint()
-     recommendationMessage.text = if (homeRecommendations.isEmpty()) "暂无可推荐的新歌" else ""
     }.onFailure { recommendationMessage.text = requestError(it) }
    }
   }
   recommendationWorker = worker
   worker.execute()
+ }
+
+ private fun preferenceKey(kind: String) =
+  "recommendation.${accountPanel?.signedInAccount?.id ?: 0}.$kind"
+
+ private fun preferenceValues(kind: String): Set<String> =
+  recommendationPreferences.getProperty(preferenceKey(kind), "").split('\n').filter(String::isNotBlank).toSet()
+
+ private fun rememberRecommendations(videos: List<BiliVideo>) {
+  val ids = (preferenceValues("seen") + videos.map(BiliVideo::bvid)).toList().takeLast(1000)
+  val titles = (preferenceValues("titles") + videos.map { RecommendationFilter.titleKey(it.title) }).toList().takeLast(1000)
+  recommendationPreferences.setProperty(preferenceKey("seen"), ids.joinToString("\n"))
+  recommendationPreferences.setProperty(preferenceKey("titles"), titles.joinToString("\n"))
+  runCatching { save() }.onFailure { recommendationMessage.text = "推荐记录保存失败" }
+ }
+
+ private fun renderHomeRecommendations() {
+  recommendationGrid.removeAll()
+  homeRecommendations.forEach { video ->
+   knownVideos[video.bvid] = video
+   recommendationGrid.add(trackRow(video.asTrack(), video, compact = true))
+  }
+  recommendationGrid.revalidate()
+  recommendationGrid.repaint()
+  recommendationMessage.text = if (homeRecommendations.isEmpty()) "暂时没有更多符合偏好的音乐" else ""
+ }
+
+ private fun changeRecommendationPreference(kind: String, values: Set<String>): Boolean {
+  val key = preferenceKey(kind)
+  val previous = recommendationPreferences.getProperty(key)
+  recommendationPreferences.setProperty(key, values.joinToString("\n"))
+  return runCatching { save() }.fold({ true }, {
+   if (previous == null) recommendationPreferences.remove(key) else recommendationPreferences.setProperty(key, previous)
+   showPlaylistNotice("推荐偏好未保存", "无法保存，请稍后再试")
+   false
+  })
+ }
+
+ private fun dismissRecommendation(track: Track, blockCreator: Boolean) {
+  val videoId = track.id.substringBefore("#p=")
+  val creator = knownVideos[videoId]?.author?.ifBlank { track.creator } ?: track.creator
+  val kind = if (blockCreator) "blocked" else "hidden"
+  val value = if (blockCreator) creator else videoId
+  if (value.isBlank() || !changeRecommendationPreference(kind, preferenceValues(kind) + value)) return
+  homeRecommendations = homeRecommendations.filter {
+   if (blockCreator) it.author != creator else it.bvid != videoId
+  }
+  val savedIds = members.values.flatten().map { it.substringBefore("#p=") }.toSet()
+  val playing = current?.let(::queueKey)
+  queue = queue.filter { item ->
+   queueKey(item) == playing || item.id.substringBefore("#p=") in savedIds ||
+    (if (blockCreator) item.creator != creator else item.id.substringBefore("#p=") != videoId)
+  }
+  renderHomeRecommendations()
+  showHeartQueue()
+ }
+
+ private fun manageRecommendationPreferences() {
+  val rows = JPanel().apply {
+   isOpaque = false
+   layout = BoxLayout(this, BoxLayout.Y_AXIS)
+  }
+  val blocked = preferenceValues("blocked")
+  if (blocked.isEmpty()) rows.add(JLabel("暂无屏蔽的 UP 主").apply {
+   foreground = Color(232, 229, 217)
+   font = Font(desktopFont, Font.BOLD, 16)
+  })
+  blocked.forEach { creator ->
+   val row = JPanel(BorderLayout(12, 0)).apply {
+    isOpaque = false
+    border = BorderFactory.createEmptyBorder(8, 8, 8, 8)
+    add(JLabel(creator).apply { foreground = Color(232, 229, 217) }, BorderLayout.CENTER)
+   }
+   row.add(button("解除屏蔽") {
+    if (changeRecommendationPreference("blocked", preferenceValues("blocked") - creator)) {
+     rows.remove(row); rows.revalidate(); rows.repaint()
+    }
+   }, BorderLayout.EAST)
+   rows.add(row)
+  }
+  val scroll = themeScroll(JScrollPane(rows)).apply {
+   preferredSize = Dimension(430, 260)
+   horizontalScrollBarPolicy = ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+  }
+  showPlayerDialog("推荐偏好 · 屏蔽的 UP 主", scroll, closable = true) { dialog ->
+   listOf(button("重置推荐记录") {
+    val keys = listOf("seen", "titles", "hidden")
+    val old = keys.associateWith { recommendationPreferences.getProperty(preferenceKey(it), "") }
+    keys.forEach { recommendationPreferences.remove(preferenceKey(it)) }
+    runCatching { save() }.onSuccess { dialog.dispose(); loadHomeRecommendations() }.onFailure {
+     old.forEach { (kind, value) -> recommendationPreferences.setProperty(preferenceKey(kind), value) }
+     showPlaylistNotice("推荐记录未重置", "无法保存，请稍后再试")
+    }
+   }, button("关闭") { dialog.dispose() })
+  }
  }
 
  private fun showFavoriteCreators() {
@@ -912,9 +1098,173 @@ class DesktopApp {
   }
  }
 
+ private var heartSelectedFolders = emptySet<Long>()
+ private var heartSelectionAccount: Long? = null
+ private var heartSourceWorker: SwingWorker<Map<String, List<BiliVideo>>, Unit>? = null
+ private var heartRecommendations: HeartRecommendations? = null
+ private var heartWorker: SwingWorker<List<Track>, Unit>? = null
+ private var heartAccount: BiliAccount? = null
+ private var heartWaiting = false
+ private var heartRetryAfter = 0L
+
+ private fun stopHeartMode() {
+  heartSourceWorker?.cancel(true)
+  heartSourceWorker = null
+  heartRecommendations = null
+  heartAccount = null
+  heartWorker?.cancel(true)
+  heartWorker = null
+  heartWaiting = false
+ }
+
+ private fun showHeartQueue() {
+  if (page != "心动模式") return
+  val songs = queue.toList()
+  browser.open("心动模式", listOf("选择歌单" to { chooseHeartPlaylists() }, "换一批" to { startHeartMode() }),
+   loader = { BiliPage(songs, false) }, key = Track::id,
+   renderer = { track -> trackRow(track, knownVideos[track.id.substringBefore("#p=")]) })
+ }
+
+ private fun chooseHeartPlaylists() {
+  val account = accountPanel?.signedInAccount ?: run { openAccountPage(); return }
+  val chosen = pickBiliFolders("心动模式 · 选择歌单", "开始播放", remoteFolders.values.toList(),
+   multiple = true, selectAll = true,
+   initiallySelected = if (heartSelectionAccount == account.id) heartSelectedFolders else emptySet())
+  if (chosen.isEmpty()) return
+  heartSelectionAccount = account.id
+  heartSelectedFolders = chosen.map(BiliFolder::id).toSet()
+  startHeartMode()
+ }
+
+ private fun startHeartMode() {
+  val account = accountPanel?.signedInAccount ?: run { openAccountPage(); return }
+  val folders = remoteFolders.filterValues {
+   heartSelectionAccount == account.id && it.id in heartSelectedFolders
+  }
+  if (folders.isEmpty()) { chooseHeartPlaylists(); return }
+  cancelShuffle()
+  stopHeartMode()
+  reportCollectionStatus("正在读取选中的歌单…", pending = true)
+  val worker = object : SwingWorker<Map<String, List<BiliVideo>>, Unit>() {
+   override fun doInBackground(): Map<String, List<BiliVideo>> {
+    val songs = linkedMapOf<String, List<BiliVideo>>()
+    for ((name, folder) in folders) {
+     if (isCancelled) throw InterruptedException()
+     songs[name] = biliClient.videos(account, folder)
+    }
+    return songs
+   }
+   override fun done() {
+    if (heartSourceWorker !== this || isCancelled) return
+    heartSourceWorker = null
+    reportCollectionStatus("")
+    if (!frame.isDisplayable || accountPanel?.signedInAccount !== account) return
+    runCatching { get() }.onSuccess { loaded ->
+     loaded.forEach { (name, songs) -> cacheFolder(name, songs) }
+     val saved = loaded.values.flatten().map(BiliVideo::asTrack).distinctBy(::queueKey).shuffled()
+     if (saved.isEmpty()) {
+      showPlaylistNotice("心动模式", "选中的歌单里还没有可播放的音乐")
+     } else activateHeartMode(saved, account)
+    }.onFailure { showPlaylistNotice("读取心动歌单失败", requestError(it)) }
+   }
+  }
+  heartSourceWorker = worker
+  worker.execute()
+ }
+
+ private fun activateHeartMode(saved: List<Track>, account: BiliAccount) {
+  val savedIds = members.values.flatten().toSet()
+  heartAccount = account
+  heartRecommendations = HeartRecommendations(saved, savedIds + recent)
+  heartRetryAfter = 0
+  queue = saved.take(12)
+  deferredCollectionParts.clear()
+  deferredCollectionParts.addAll(queue.filter { "#p=" !in it.id }.map(Track::id))
+  visitedQueue.clear()
+  playbackMode = 0
+  partPlaybackMode = null
+  page = "心动模式"
+  refresh()
+  showHeartQueue()
+  play(queue.first())
+  refillHeartQueue()
+ }
+
+ private fun refillHeartQueue() {
+  val engine = heartRecommendations ?: return
+  if (heartAccount !== accountPanel?.signedInAccount) {
+   stopHeartMode()
+   return
+  }
+  if (heartWorker != null || System.currentTimeMillis() < heartRetryAfter) return
+  val account = accountPanel?.signedInAccount
+  val hidden = preferenceValues("hidden")
+  val blocked = preferenceValues("blocked")
+  val worker = object : SwingWorker<List<Track>, Unit>() {
+   override fun doInBackground() = engine.collect(8) { seed, source ->
+    if (isCancelled) throw InterruptedException()
+    val videos = when (source) {
+     0 -> biliClient.relatedMusic(seed.id.substringBefore("#p="), account)
+     1 -> if (seed.creator.isBlank()) emptyList() else biliClient.search(seed.creator + " 音乐", account)
+     else -> {
+      val names = seed.title.replace(Regex("【[^】]*】|《|》"), " ")
+       .split(Regex("""\s*[-–—|｜]\s*""")).map(String::trim).filter(String::isNotBlank)
+      val query = names.lastOrNull()?.take(50).orEmpty()
+      if (query.isBlank()) emptyList() else biliClient.search(query + " 音乐", account)
+     }
+    }
+    videos.filter { RecommendationFilter.isMusic(it) && it.bvid !in hidden && it.author !in blocked }
+     .map(BiliVideo::asTrack)
+   }
+   override fun done() {
+    if (heartWorker !== this) return
+    heartWorker = null
+    if (heartRecommendations !== engine || accountPanel?.signedInAccount !== account || !frame.isDisplayable) return
+    runCatching { get() }.onSuccess { songs ->
+     val known = queue.map(::queueKey).toMutableSet()
+     val currentHidden = preferenceValues("hidden")
+     val currentBlocked = preferenceValues("blocked")
+     val added = songs.filter {
+      it.id.substringBefore("#p=") !in currentHidden && it.creator !in currentBlocked && known.add(queueKey(it))
+     }
+     if (added.isEmpty()) {
+      heartRetryAfter = System.currentTimeMillis() + 60_000
+      reportCollectionStatus("暂时没有更多相关音乐，可稍后换一批")
+      heartWaiting = false
+      return@onSuccess
+     }
+     val index = queue.indexOfFirst { queueKey(it) == current?.let(::queueKey) }
+     val waiting = queue.drop(index + 1)
+     val mixed = mutableListOf<Track>()
+     var fresh = 0
+     waiting.chunked(2).forEach { pair ->
+      mixed.addAll(pair)
+      added.getOrNull(fresh++)?.let(mixed::add)
+     }
+     mixed.addAll(added.drop(fresh.coerceAtMost(added.size)))
+     queue = queue.take(index + 1) + mixed
+     deferredCollectionParts.addAll(added.filter { "#p=" !in it.id }.map(Track::id))
+     showHeartQueue()
+     reportCollectionStatus("")
+     if (heartWaiting) {
+      heartWaiting = false
+      queue.getOrNull(index + 1)?.let { play(it) }
+     }
+    }.onFailure {
+     heartRetryAfter = System.currentTimeMillis() + 60_000
+     heartWaiting = false
+     reportCollectionStatus("心动模式补充失败 · ${requestError(it)}")
+    }
+   }
+  }
+  heartWorker = worker
+  worker.execute()
+ }
+
  private fun shuffleTracks(tracks: List<Track>) = startShuffle { tracks }
 
  private fun startShuffle(collection: Boolean = false, source: (BiliAccount?) -> List<Track>) {
+  stopHeartMode()
   cancelShuffle()
   collectionShufflePending = collection
   if (collection) reportCollectionStatus("正在读取合集，准备随机播放…", pending = true)
@@ -1101,6 +1451,7 @@ class DesktopApp {
    video?.published?.let { "发布 ${formatPublished(it)}" }
   )
   val row = browseRow(track.title, metadata.joinToString("  ·  "), video?.cover.orEmpty(), "播放", compact) {
+   if (page != "心动模式") stopHeartMode()
    deferredCollectionParts.clear()
    val rows = if (page == "首页") homeRecommendations else browser.items
    queue = rows.mapNotNull { item ->
@@ -1121,6 +1472,11 @@ class DesktopApp {
    add(popupItem("下一首播放") { enqueueNext(track) })
    add(popupItem("加入队列") { enqueueTrack(track) })
    add(popupItem("添加到歌单") { chooseTrackPlaylist(track) })
+   if (page == "首页" || page == "心动模式") {
+    add(popupItem("不感兴趣") { dismissRecommendation(track, false) })
+    if (track.creator.isNotBlank() || !video?.author.isNullOrBlank())
+     add(popupItem("屏蔽此 UP 主") { dismissRecommendation(track, true) })
+   }
    if (page == "音乐库") {
     val folder = remoteFolders[playlist.selectedItem]
     val account = accountPanel?.signedInAccount
@@ -1539,7 +1895,8 @@ class DesktopApp {
  }
 
  private fun pickBiliFolders(
-  title: String, action: String, folders: List<BiliFolder>, multiple: Boolean = false
+  title: String, action: String, folders: List<BiliFolder>, multiple: Boolean = false,
+  selectAll: Boolean = false, initiallySelected: Set<Long> = emptySet()
  ): List<BiliFolder> {
   if (folders.isEmpty()) {
    showPlayerDialog(title, JLabel("没有可选择的 B 站收藏夹"), closable = true) { emptyList() }
@@ -1599,7 +1956,15 @@ class DesktopApp {
    choices.forEach { (choice, _) ->
     choice.addItemListener { confirm.isEnabled = choices.any { it.first.isSelected } }
    }
-   listOf(button("取消") { dialog.dispose() }, confirm)
+   choices.forEach { (choice, folder) -> choice.isSelected = folder.id in initiallySelected }
+   val actions = mutableListOf<JButton>()
+   if (selectAll && multiple) actions.add(button("全选 / 取消全选") {
+    val checked = !choices.all { it.first.isSelected }
+    choices.forEach { it.first.isSelected = checked }
+   })
+   actions.add(button("取消") { dialog.dispose() })
+   actions.add(confirm)
+   actions
   }
   return selected
  }
@@ -1704,7 +2069,7 @@ class DesktopApp {
   audioSession = null
  }
 
- private fun play(t: Track, startAt: Long = 0, initiallyPaused: Boolean = false, seeking: Boolean = false) {
+ private fun play(t: Track, startAt: Long = 0, initiallyPaused: Boolean = false, seeking: Boolean = false, resumeMs: Long? = null) {
   val id = BilibiliLinks.parseVideoId(t.id.substringBefore("#p=")) ?: BilibiliLinks.parseVideoId(t.uri)
   val part = t.id.substringAfter("#p=", "1").toIntOrNull()?.coerceAtLeast(1) ?: 1
   if (id == null) { showNotice("这条记录缺少有效的 B 站视频编号"); return }
@@ -1718,14 +2083,15 @@ class DesktopApp {
   visitedQueue.add(queueKey(t))
   visitedParts.add(part)
   val account = accountPanel?.signedInAccount
-  val session = DesktopAudioSession(startAt, initiallyPaused, playerVolume)
+  val session = DesktopAudioSession(resumeMs ?: startAt * 1000, initiallyPaused, playerVolume)
   audioSession = session
+  lyricSearchTitle = null
   current = t
   nowPlaying.text = t.title
   nowPlaying.toolTipText = t.title
   nowDetail.text = if (t.creator.isBlank()) "B 站音轨" else t.creator
   seekPending = seeking
-  if (!seeking) showAudioLoading(true)
+  if (!seeking || resumeMs != null) showAudioLoading(true)
   if (!seeking) {
    scrubbing = false
    timeProgress.isEnabled = false
@@ -1752,6 +2118,8 @@ class DesktopApp {
       visitedQueue.addAll(alreadyPlayed)
      }
      activeAudio = audio
+     if (heartRecommendations != null) showHeartQueue()
+     lyricSearchTitle = lyricTitleFor(t, part, audio.parts)
      activeDuration = audio.duration
      if (!scrubbing) {
       timeProgress.maximum = activeDuration.coerceAtLeast(0)
@@ -1765,6 +2133,10 @@ class DesktopApp {
       if (playbackWorker !== this) return@invokeLater
       showAudioLoading(false)
       if (tracks.none { it.id == t.id }) tracks = tracks + t
+      if (heartRecommendations != null) {
+       val index = queue.indexOfFirst { queueKey(it) == queueKey(t) }
+       if (queue.size - index - 1 <= 4) refillHeartQueue()
+      }
       recent = recordRecent(recent, t.id)
       runCatching { save() }.onFailure { showNotice("无法保存最近播放") }
      }
@@ -1778,11 +2150,17 @@ class DesktopApp {
     runCatching { get() }.onSuccess {
      if (!scrubbing) next(automatic = true)
     }.onFailure {
+     val interruption = (it as? java.util.concurrent.ExecutionException)?.cause as? AudioStreamInterrupted
+     if (interruption != null && resumeMs == null && interruption.positionMs > startAt * 1000 && !scrubbing) {
+      play(t, startAt = interruption.positionMs / 1000, initiallyPaused = session.isPaused,
+       seeking = true, resumeMs = interruption.positionMs)
+      return
+     }
      activeAudio = null
      seekPending = false
      timeProgress.isEnabled = false
-     nowDetail.text = "播放失败"
-     showPlaylistNotice("加载歌曲失败", requestError(it))
+     nowDetail.text = if (interruption != null || resumeMs != null) "播放中断" else "播放失败"
+     showPlaylistNotice(if (nowDetail.text == "播放中断") "无法继续播放" else "加载歌曲失败", requestError(it))
     }
    }
   }
@@ -1811,6 +2189,19 @@ class DesktopApp {
  }
 
  private fun next(automatic: Boolean = false) {
+  if (heartRecommendations != null && partPlaybackMode == null && playbackMode == 0) {
+   val index = queue.indexOfFirst { queueKey(it) == current?.let(::queueKey) }
+   if (index >= 0 && index + 1 >= queue.size) {
+    heartWaiting = true
+    reportCollectionStatus("正在补充心动模式队列…")
+    refillHeartQueue()
+    if (heartWorker == null) {
+     heartWaiting = false
+     reportCollectionStatus("暂时没有更多相关音乐，可稍后换一批")
+    }
+    return
+   }
+  }
   val track = current
   val base = track?.id?.substringBefore("#p=")
   val part = track?.id?.substringAfter("#p=", "1")?.toIntOrNull() ?: 1
@@ -1998,7 +2389,7 @@ class DesktopApp {
   val popup = roundedPopup()
   addQueueHeader(popup, "播放队列", queue.size, playbackMode,
    onMode = { cycleQueueMode(); showQueue(anchor) },
-   clear = if (queue.isEmpty()) null else { { queue = emptyList(); deferredCollectionParts.clear(); showQueue(anchor) } })
+   clear = if (queue.isEmpty()) null else { { stopHeartMode(); queue = emptyList(); deferredCollectionParts.clear(); showQueue(anchor) } })
   val entries = queueEntries()
   if (queue.isEmpty()) {
    entries.add(JLabel("队列为空", SwingConstants.CENTER).apply {
@@ -2120,6 +2511,9 @@ class DesktopApp {
    previous.stringPropertyNames().filter { it == "names" || it.startsWith("playlist.") || it.startsWith("imported.") || it.startsWith("up.") }
     .forEach { data.setProperty(it, previous.getProperty(it)) }
   }
+  recommendationPreferences.stringPropertyNames().forEach {
+   data.setProperty(it, recommendationPreferences.getProperty(it))
+  }
   selectedFolders.stringPropertyNames().forEach { data.setProperty("selectedFolders.$it", selectedFolders.getProperty(it)) }
   savedCollections.forEach { (account, items) ->
    val json = org.json.JSONArray()
@@ -2146,6 +2540,7 @@ class DesktopApp {
   data.setProperty("searchHistory", searchHistory.joinToString("\n"))
   data.setProperty("home.greeting", greeting)
   data.setProperty("theme", themeName)
+  data.setProperty("jojoLyrics", jojoLyrics.toString())
   data.setProperty("language", if (english) "en" else "zh")
   data.setProperty("cache.directory", cacheDirectory.absolutePath)
   followGroups.stringPropertyNames().forEach { data.setProperty("followGroup.$it", followGroups.getProperty(it)) }
@@ -2162,7 +2557,11 @@ class DesktopApp {
   runCatching {
    val data = Properties()
    storage.inputStream().use { data.load(it) }
+   data.stringPropertyNames().filter { it.startsWith("recommendation.") }.forEach {
+    recommendationPreferences.setProperty(it, data.getProperty(it))
+   }
    english = data.getProperty("language") == "en"
+   jojoLyrics = data.getProperty("jojoLyrics").toBoolean()
    themeName = when (val stored = data.getProperty("theme")) {
     "薄荷绿" -> "墨绿色"
     "冰川蓝" -> "墨蓝色"
@@ -2217,7 +2616,7 @@ private class RoundedPanel(private val radius:Int):JPanel(){
 fun main(){System.setProperty("awt.useSystemAAFontSettings","on");System.setProperty("swing.aatext","true");SwingUtilities.invokeLater{val uiFont=javax.swing.plaf.FontUIResource(desktopFont,Font.PLAIN,14);UIManager.getDefaults().keys().toList().filter{it.toString().endsWith(".font")}.forEach{UIManager.put(it,uiFont)};UIManager.put("Label.foreground",Color(220,218,232));UIManager.put("CheckBox.foreground",Color(220,218,232));UIManager.put("CheckBox.background",panelColor);DesktopApp().show()}}
 
 
-private class HoverButton(text:String):JButton(text){
+internal class HoverButton(text:String):JButton(text){
  private var progress=0f
  private var target=0f
  private var keyboardFocus = false

@@ -8,8 +8,10 @@ import javax.sound.sampled.AudioFormat
 import javax.sound.sampled.AudioSystem
 import javax.sound.sampled.SourceDataLine
 
+internal class AudioStreamInterrupted(val positionMs: Long) : IllegalStateException("音轨提前中断，请稍后重试")
+
 internal class DesktopAudioSession(
- private val startAt: Long = 0,
+ private val startAtMs: Long = 0,
  initiallyPaused: Boolean = false,
  initialVolume: Int = 100
 ) {
@@ -19,7 +21,8 @@ internal class DesktopAudioSession(
  @Volatile var volume: Int = initialVolume
  @Volatile private var line: SourceDataLine? = null
  @Volatile private var decoder: Process? = null
- val seconds: Long get() = startAt + (line?.longFramePosition ?: 0) / 44100
+ val positionMs: Long get() = startAtMs + (line?.longFramePosition ?: 0) * 1000 / 44100
+ val seconds: Long get() = positionMs / 1000
  val isPaused: Boolean get() = paused
 
  fun togglePause() = synchronized(lock) {
@@ -45,7 +48,8 @@ internal class DesktopAudioSession(
    val address = proxy.address() as? InetSocketAddress
    if (address != null) command += listOf("-http_proxy", java.net.URI("http", null, address.hostString, address.port, null, null, null).toString())
   }
-  if (startAt > 0) command += listOf("-ss", "$startAt")
+  command += listOf("-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "2")
+  if (startAtMs > 0) command += listOf("-ss", "${startAtMs / 1000}.${(startAtMs % 1000).toString().padStart(3, '0')}")
   command += listOf("-i", audio.url.toString(), "-vn", "-ac", "2", "-ar", "44100", "-f", "s16le", "pipe:1")
   val format = AudioFormat(44100f, 16, 2, true, false)
   val output = AudioSystem.getSourceDataLine(format)
@@ -88,14 +92,20 @@ internal class DesktopAudioSession(
     }
    }
    if (!cancelled) {
-    check(process.waitFor() == 0 && played) { "无法解码 B 站音轨，请重试或选择其他曲目" }
+    val exitCode = process.waitFor()
     output.drain()
+    if (!cancelled && interrupted(exitCode, played, positionMs, audio.duration)) {
+     throw AudioStreamInterrupted(positionMs)
+    }
    }
   } finally {
    cancel()
    output.close()
   }
  }
+
+ private fun interrupted(exitCode: Int, played: Boolean, positionMs: Long, duration: Int): Boolean =
+  !played || (if (duration > 0) positionMs + 2000 < duration * 1000L else exitCode != 0)
 
  private fun applyVolume(buffer: ByteArray, size: Int, gain: Int) {
   for (i in 0 until size step 2) {
