@@ -15,7 +15,7 @@ internal class HomeMusicFeed {
         candidates.entries.removeIf { !isRecent(it.value, now) }
         var requests = 0
         var skipped = 0
-        while (!enough(candidates.values.toList()) && requests < 3 && skipped < keywords.size) {
+        while (!enough(candidates.values.toList()) && requests < 12 && skipped < keywords.size) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             val index = cursor % keywords.size
             if (exhausted[index]) {
@@ -23,6 +23,7 @@ internal class HomeMusicFeed {
                 skipped++
                 continue
             }
+            if (requests > 0) Thread.sleep(300)
             val response = fetch(keywords[index], pages[index])
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             pages[index]++

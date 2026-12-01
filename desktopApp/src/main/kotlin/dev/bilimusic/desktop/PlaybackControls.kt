@@ -301,7 +301,7 @@ class PlayerToolTipUI : javax.swing.plaf.ToolTipUI() {
 
 
 
-internal class AudioLoadingIndicator : JPanel(FlowLayout(FlowLayout.CENTER, 8, 0)) {
+internal class AudioLoadingIndicator(showLabel: Boolean = true) : JPanel(FlowLayout(FlowLayout.CENTER, 8, 0)) {
  private var startedAt = 0L
  private val ring = object : JComponent() {
   init { preferredSize = Dimension(18, 18) }
@@ -323,7 +323,7 @@ internal class AudioLoadingIndicator : JPanel(FlowLayout(FlowLayout.CENTER, 8, 0
  init {
   isOpaque = false
   add(ring)
-  add(JLabel("加载中…").apply {
+  if (showLabel) add(JLabel("加载中…").apply {
    foreground = Color(208, 205, 195)
    font = Font(desktopFont, Font.PLAIN, 12)
   })

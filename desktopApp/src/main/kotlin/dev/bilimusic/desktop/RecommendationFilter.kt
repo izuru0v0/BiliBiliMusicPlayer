@@ -31,7 +31,7 @@ internal object RecommendationFilter {
     ): List<BiliVideo> {
         val titles = seenTitles.toMutableSet()
         val authors = mutableMapOf<String, Int>()
-        return pool.shuffled().distinctBy(BiliVideo::bvid).filter { video ->
+        return pool.distinctBy(BiliVideo::bvid).filter { video ->
             val key = titleKey(video.title)
             if (!isMusic(video) || video.bvid in excluded || video.bvid in seen ||
                 video.bvid in hidden || video.author in blocked || key.isBlank() || key in titles) return@filter false

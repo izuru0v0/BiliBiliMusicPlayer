@@ -21,11 +21,14 @@
 | 平台 | 说明 |
 | --- | --- |
 | Windows | 桌面版 |
-| Linux | 桌面版，需要图形桌面、Java 和 FFmpeg |
+| Linux | 桌面版，提供启动包，需要 Java 17+ 和 FFmpeg |
 | Android | 支持 Android 8.0 及以上 |
-| Web、iOS | 基础版，支持 BV 链接播放、本地歌单和最近播放 |
+| iOS | SwiftUI + AVPlayer，搜索、分 P、锁屏播放等功能已补代码，待 Xcode 验证 |
+| Web | 基础版，支持 BV 链接播放、本地歌单和最近播放 |
 
 
+
+[Linux 与 iOS 运行步骤](docs/platforms.md)
 
 ## 免责声明
 

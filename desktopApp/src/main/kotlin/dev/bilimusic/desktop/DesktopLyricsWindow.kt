@@ -15,6 +15,7 @@ internal class DesktopLyricsWindow(owner: JFrame) {
     private var line = ""
     private var nextLine = ""
     private var timedLine: LyricLine? = null
+    private var upcoming = false
     private var playbackMs = 0L
     private var timingTrack: String? = null
     private var offsetMs = 0L
@@ -86,12 +87,12 @@ internal class DesktopLyricsWindow(owner: JFrame) {
                 g.color = Color(0, 0, 0, 220)
                 g.draw(outline)
                 g.color = when {
-                    !active -> Color(208, 205, 195)
+                    !active || upcoming -> Color(208, 205, 195)
                     jojo -> Color(255, 214, 74)
                     else -> Color.WHITE
                 }
                 g.fill(outline)
-                if (active) {
+                if (active && !upcoming) {
                     var completed = 0
                     var start = 0
                     val fill = Area()
@@ -262,6 +263,12 @@ internal class DesktopLyricsWindow(owner: JFrame) {
         this.line = line
         this.nextLine = nextLine
         jojo = jojoStyle
+        lyrics.repaint()
+    }
+
+    fun showUpcoming(value: Boolean) {
+        if (upcoming == value) return
+        upcoming = value
         lyrics.repaint()
     }
 

@@ -8,8 +8,11 @@ import javax.swing.*
 
 internal var bg=Color(16,16,17)
 internal var panelColor=Color(25,25,27)
-internal val desktopFont = GraphicsEnvironment.getLocalGraphicsEnvironment()
- .availableFontFamilyNames.firstOrNull { it.equals("Microsoft YaHei UI", ignoreCase = true) } ?: "SansSerif"
+internal val desktopFont = GraphicsEnvironment.getLocalGraphicsEnvironment().availableFontFamilyNames.let { available ->
+ listOf("Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Micro Hei", "Source Han Sans SC")
+  .firstNotNullOfOrNull { preferred -> available.firstOrNull { it.equals(preferred, ignoreCase = true) } }
+  ?: "SansSerif"
+}
 private data class PlayerTheme(val accent: Color, val background: Color, val surface: Color)
 private val themes = linkedMapOf(
  "黄黑色" to PlayerTheme(Color(248, 211, 71), Color(16, 16, 17), Color(25, 25, 27)),
@@ -100,8 +103,7 @@ class DesktopApp {
  private val thumbnailExecutor = java.util.concurrent.Executors.newFixedThreadPool(3) { task ->
   Thread(task, "BiliMusic thumbnail").apply { isDaemon = true }
  }
- private val loginStore = if (System.getProperty("os.name").startsWith("Windows"))
-  DesktopLoginStore(File(storage.parentFile, "login.dpapi")) else null
+ private val loginStore = DesktopLoginStore(File(storage.parentFile, "login.dpapi"))
  private val remoteFolders = linkedMapOf<String, BiliFolder>()
  private val selectedFolders = Properties()
  private val savedCollections = linkedMapOf<String, List<BiliCollection>>()
@@ -156,10 +158,15 @@ class DesktopApp {
  private val browser = PagedBrowser(::button, ::requestError, ::tr)
  private val recommendationGrid = JPanel(GridLayout(0, 2, 10, 8)).apply { isOpaque = false }
  private val recommendationMessage = JLabel("", SwingConstants.CENTER)
+ private val recommendationLoading = AudioLoadingIndicator(showLabel = false).apply {
+  isVisible = false
+  preferredSize = Dimension(26, 26)
+ }
  private var homeRecommendations = emptyList<BiliVideo>()
  private var recommendationWorker: SwingWorker<List<BiliVideo>, Unit>? = null
  private var shuffleWorker: SwingWorker<List<Track>, Unit>? = null
  private var creatorQueueWorker: SwingWorker<List<Track>, Unit>? = null
+ private var restoringLogin = true
  private var recommendationsOpened = false
  private val knownVideos = mutableMapOf<String, BiliVideo>()
  private val recommendationPreferences = Properties()
@@ -206,6 +213,7 @@ class DesktopApp {
     stopAudio()
     browser.stop()
     recommendationWorker?.cancel(true)
+    recommendationLoading.animate(false)
     creatorQueueWorker?.cancel(true)
     collectionQueueWorker?.cancel(true)
     collectionStatusTimer.stop()
@@ -314,7 +322,7 @@ class DesktopApp {
   var avatarWorker: SwingWorker<Icon, Unit>? = null
   val signOut = button("") {
    if (!confirmSignOut()) return@button
-   runCatching { loginStore?.clear() }.onFailure {
+   runCatching { loginStore.clear() }.onFailure {
     showPlaylistNotice("退出登录失败", "无法清除本机保存的登录凭据")
     return@button
    }
@@ -324,6 +332,7 @@ class DesktopApp {
    nickname.text = ""
    nickname.toolTipText = null
    accountPanel?.signOut()
+   resetHomeRecommendations()
    groupMembers.clear()
    folderRequest?.cancel(true)
    folderRequest = null
@@ -449,7 +458,10 @@ class DesktopApp {
    maximumSize = Dimension(Int.MAX_VALUE, Int.MAX_VALUE)
    add(clearPanel(BorderLayout()).apply {
     add(label("新歌推荐", 22, Color(242, 240, 232), true), BorderLayout.WEST)
-    add(button("刷新") { loadHomeRecommendations() }, BorderLayout.EAST)
+    add(clearPanel(FlowLayout(FlowLayout.RIGHT, 8, 0)).apply {
+     add(recommendationLoading)
+     add(button("刷新") { loadHomeRecommendations() })
+    }, BorderLayout.EAST)
    }, BorderLayout.NORTH)
    recommendationMessage.font = Font(desktopFont, Font.PLAIN, 14)
    recommendationMessage.foreground = Color(181, 176, 160)
@@ -501,9 +513,10 @@ class DesktopApp {
      runCatching { get() }.onSuccess { avatar.icon = it }
     }
    }.also { worker -> worker.execute() }
-   runCatching { loginStore?.save(it) }.onFailure {
+   runCatching { loginStore.save(it) }.onFailure {
     showPlaylistNotice("登录状态未保存", "当前仍可使用，重启后需要重新扫码")
    }
+   resetHomeRecommendations()
    page = "首页"
    refresh()
    updateSidebar()
@@ -622,14 +635,13 @@ class DesktopApp {
     updateLyrics(current, activeDuration)
     val rawPositionMs = if (scrubbing) timeProgress.value * 1000L else session?.positionMs ?: 0
     val positionMs = window.adjustedPosition(current?.id, rawPositionMs)
-    val nextIndex = lyrics.nextLyricIndex(positionMs)
-    val timedLine = lyrics.getOrNull(nextIndex - 1)
-    val line = timedLine?.text.orEmpty().ifBlank {
+    val lyricFrame = desktopLyricFrame(lyrics, positionMs)
+    val line = lyricFrame.text.ifBlank {
      tr(if (current == null) "尚未播放音乐" else lyricStatus)
     }
-    val nextLine = lyrics.getOrNull(nextIndex)?.text.orEmpty()
-    window.update(line, jojoLyrics, nextLine)
-    window.updateTiming(timedLine, positionMs)
+    window.update(line, jojoLyrics, lyricFrame.nextText)
+    window.updateTiming(lyricFrame.timedLine, positionMs)
+    window.showUpcoming(lyricFrame.upcoming)
    }
   }.apply { start() }
   val progressTimer = Timer(60) {
@@ -662,16 +674,22 @@ class DesktopApp {
   root.add(bottom, BorderLayout.SOUTH)
   styleInputs(root);frame.contentPane=root;frame.minimumSize=Dimension(1150,820);frame.setSize(1400,940);frame.setLocationRelativeTo(null);refresh()
   object : SwingWorker<BiliAccount?, Unit>() {
-   override fun doInBackground() = loginStore?.restore(biliClient)
+   override fun doInBackground() = loginStore.restore(biliClient)
    override fun done() {
-    if (!frame.isDisplayable || account.signedInAccount != null) return
-    runCatching { get() }.onSuccess { restored ->
+    restoringLogin = false
+    if (!frame.isDisplayable) return
+    if (account.signedInAccount == null) runCatching { get() }.onSuccess { restored ->
      if (restored != null) account.restore(restored)
     }
+    refresh()
    }
   }.execute()
  }
- fun show(){frame.isVisible=true}
+ fun show(){
+  frame.isVisible=true
+  if (restoringLogin) showRecommendationLoading(true)
+  refresh()
+ }
  private fun button(s:String,action:()->Unit):JButton=HoverButton(tr(s)).apply{background=if(s=="播放选中") accent else panelColor;foreground=if(background==accent) bg else Color(208,205,195);font=Font(desktopFont,Font.BOLD,15);addActionListener{action()}}
  private fun styleInputs(c:Container){for(child in c.components){when(child){is SearchField->Unit;is JTextField->{child.background=Color(37,37,38);child.foreground=Color(235,232,222);child.caretColor=accent;child.border=BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0,0,1,0,accent),BorderFactory.createEmptyBorder(5,10,5,10))};is JCheckBox->{child.isOpaque=false;child.foreground=Color(210,207,185)};is JComboBox<*>->{child.background=Color(37,37,38);child.foreground=Color(235,232,222)};is JLabel->{if(child.foreground.red<90 && child.foreground.green<90)child.foreground=Color(190,187,165)}};if(child is Container)styleInputs(child)}}
  private fun toggleMaximized() {
@@ -839,7 +857,24 @@ class DesktopApp {
   }
  }
 
- private fun loadHomeRecommendations() {
+ private fun showRecommendationLoading(active: Boolean) {
+  recommendationLoading.isVisible = active
+  recommendationLoading.animate(active)
+ }
+
+ private fun resetHomeRecommendations() {
+  recommendationWorker?.cancel(true)
+  recommendationWorker = null
+  showRecommendationLoading(false)
+  recommendationsOpened = false
+  homeRecommendations = emptyList()
+  homeMusicFeed = HomeMusicFeed()
+  homeMusicFeedAccount = null
+  rankingCache = emptyList()
+  renderHomeRecommendations()
+ }
+
+ private fun loadHomeRecommendations(automaticRetry: Boolean = false) {
   recommendationsOpened = true
   recommendationWorker?.cancel(true)
   val account = accountPanel?.signedInAccount
@@ -855,6 +890,7 @@ class DesktopApp {
   val hidden = preferenceValues("hidden")
   val blocked = preferenceValues("blocked")
   recommendationMessage.text = ""
+  showRecommendationLoading(true)
   val worker = object : SwingWorker<List<BiliVideo>, Unit>() {
    override fun doInBackground(): List<BiliVideo> =
     feed.collect(java.time.Instant.now().epochSecond,
@@ -864,14 +900,15 @@ class DesktopApp {
    override fun done() {
     if (recommendationWorker !== this || isCancelled) return
     recommendationWorker = null
+    showRecommendationLoading(false)
     runCatching { get() }.onSuccess { ranked ->
      if (accountPanel?.signedInAccount !== account) return@onSuccess
      rankingCache = ranked
      val saved = alreadySaved.map { it.substringBefore("#p=") }.toSet()
      val next = RecommendationFilter.choose(ranked, saved + recent.map { it.substringBefore("#p=") },
       preferenceValues("seen"), preferenceValues("titles"), preferenceValues("hidden"), preferenceValues("blocked"))
-     if (next.isEmpty()) {
-      recommendationMessage.text = "本次未找到更多符合偏好的近期音乐，可稍后刷新"
+     if (next.size < 10) {
+      if (!automaticRetry) loadHomeRecommendations(automaticRetry = true) else recommendationMessage.text = ""
      } else {
       homeRecommendations = next
       renderHomeRecommendations()
@@ -2031,7 +2068,7 @@ class DesktopApp {
    "设置" -> "settings"
    else -> "home"
   })}
-  if (page == "首页" && !recommendationsOpened) loadHomeRecommendations()
+  if (page == "首页" && !recommendationsOpened && !restoringLogin) loadHomeRecommendations()
   navButtons.forEach{(name,btn)->btn.background=if(name==page) accent else panelColor;btn.foreground=if(name==page) bg else Color(208,205,195)}
   val visible=when(page){"音乐库"->tracks.filter{it.id in members[playlist.selectedItem.toString()].orEmpty()};"最近播放"->recent.mapNotNull{id->tracks.find{it.id==id}};else->emptyList()}
   if (page in listOf("音乐库", "最近播放")) {

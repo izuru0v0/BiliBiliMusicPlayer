@@ -1,15 +1,20 @@
 name: BiliMusic
+options:
+  deploymentTarget:
+    iOS: "16.0"
 targets:
   BiliMusic:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
     sources: [Sources]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.bilimusic.ios
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: B站音乐播放器
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        SWIFT_STRICT_CONCURRENCY: targeted
+        TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         FRAMEWORK_SEARCH_PATHS: $(inherited) $(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)
         OTHER_LDFLAGS: $(inherited) -framework BiliMusicCore
@@ -17,5 +22,15 @@ targets:
       - name: Build Kotlin framework
         basedOnDependencyAnalysis: false
         script: |
+          set -e
           cd "$SRCROOT/.."
-          ./gradlew :shared:embedAndSignAppleFrameworkForXcode
+          bash ./gradlew :shared:embedAndSignAppleFrameworkForXcode
+schemes:
+  BiliMusic:
+    build:
+      targets:
+        BiliMusic: all
+    run:
+      config: Debug
+    archive:
+      config: Release
